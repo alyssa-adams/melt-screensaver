@@ -1,0 +1,511 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Melt screensaver: tuning page</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden;
+    font: 12px/1.35 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; color: #e8e8ea; }
+  canvas { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; }
+  #panel { position: fixed; top: 12px; right: 12px; width: 300px; max-height: calc(100vh - 24px);
+    overflow: auto; background: rgba(18, 18, 22, .88); backdrop-filter: blur(10px);
+    border: 1px solid #34343c; border-radius: 10px; padding: 10px 12px 12px; box-sizing: border-box; }
+  #panel.hidden { display: none; }
+  button:disabled { opacity: .35; cursor: default; }
+  button { background: #2a2a31; color: #e8e8ea; border: 1px solid #44444d; border-radius: 6px;
+    padding: 5px 8px; font: inherit; cursor: pointer; }
+  button:hover { background: #34343c; }
+  button.on { background: #e8e8ea; color: #111; border-color: #e8e8ea; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; margin: 8px 0 4px; }
+  .s { margin: 7px 0; }
+  .s label { display: flex; justify-content: space-between; gap: 8px; }
+  .s label span:last-child { font-variant-numeric: tabular-nums; color: #a9a9b3; }
+  .s input { width: 100%; margin: 3px 0 0; accent-color: #e8e8ea; }
+  .group { color: #8b8b95; margin: 12px 0 2px; text-transform: uppercase; font-size: 10px; letter-spacing: .06em; }
+  textarea { width: 100%; height: 70px; box-sizing: border-box; background: #0c0c0f; color: #a9a9b3;
+    border: 1px solid #34343c; border-radius: 6px; font: 10px ui-monospace, Menlo, monospace; resize: vertical; }
+  .hint { color: #8b8b95; margin-top: 6px; }
+  #err { color: #ff8080; white-space: pre-wrap; font: 10px ui-monospace, Menlo, monospace; }
+  h1 { font-size: 13px; margin: 0 0 8px; font-weight: 600; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="panel">
+  <h1>Melt screensaver: tuning page <span id="fps" style="float:right;color:#8b8b95;font-weight:400"></span></h1>
+  <div id="sliders"></div>
+  <div class="row">
+    <button id="restart" class="melt-only">Restart, new waterfalls (R)</button>
+    <button id="load" class="melt-only">Load screenshot…</button>
+    <button id="defaults">Reset sliders</button>
+    <button id="copy">Copy settings</button>
+  </div>
+  <textarea id="out" readonly></textarea>
+  <div class="hint melt-only">Waterfall seed: <span id="seed"></span>. Drop a screenshot anywhere (Cmd+Shift+3 saves one to the Desktop). H hides this panel.</div>
+  <div id="err"></div>
+</div>
+<input type="file" id="file" accept="image/*" hidden>
+
+<script>
+'use strict';
+const $ = s => document.querySelector(s);
+const canvas = $('#c');
+const gl = canvas.getContext('webgl2', { antialias: false, preserveDrawingBuffer: true, alpha: false });
+const fail = msg => { $('#err').textContent += msg + '\n'; console.error(msg); };
+if (!gl) fail('WebGL2 is not available in this browser.');
+
+// ---------- settings ----------
+// [key, label, min, max, step, default]. Lengths are in melt pixels (of a 3584 x 2240 screenshot
+// at pixel size 1). "Copy settings" gives the values for melt/MeltSettings.swift (same names).
+const PARAMS = {
+  melt: [
+    'Timing',
+    ['pixel',       'Pixel size (restarts)',               1, 8, 1, 1],
+    ['delay',       'Still before melting (s)',            0, 10, 0.1, 0],
+    ['buildUp',     'Build-up time (s)',                   1, 120, 1, 1],
+    'Waterfalls (new places every restart)',
+    ['wfSpacing',   'Waterfall spacing (px)',              20, 800, 5, 550],
+    ['wfCover',     'Waterfall coverage',                  0, 1, 0.01, 0.27],
+    ['wfEdge',      'Waterfall edge softness',             0.005, 0.5, 0.005, 0.5],
+    ['wfStagger',   'Waterfalls start over (s)',           0, 60, 1, 0],
+    ['brightPow',   'Only bright drips (contrast)',        0.5, 8, 0.1, 0.5],
+    ['dripVar',     'Streakiness inside a waterfall',      0, 1, 0.01, 0.4],
+    'Liquid',
+    ['gravity',     'Gravity (px/s²)',                     0, 1000, 5, 605],
+    ['maxSpeed',    'Top speed (px/s)',                    10, 400, 5, 115],
+    ['drag',        'Thickness (dim paint stops)',         0, 10, 0.1, 8.8],
+    ['wobble',      'Sideways wobble',                     0, 1, 0.01, 0.05],
+    ['smooth',      'Smoothness (0 = pixel jumps)',        0, 1, 0.01, 1],
+    ['gloss',       'Wet shine',                           0, 2, 0.01, 0.21],
+    ['bump',        'Surface bumpiness',                   0, 30, 0.5, 0],
+    ['refract',     'Wet refraction (px)',                 0, 10, 0.1, 0],
+    'The colour screen behind',
+    ['bhSpeed',     'Hue shift speed (cycles/s)',          0, 0.5, 0.005, 0.005],
+    ['bhSpread',    'Hues across the screen',              0, 3, 0.01, 0.14],
+    ['bhSat',       'Saturation',                          0, 1, 0.01, 0.54],
+    ['bhBright',    'Brightness',                          0.1, 1, 0.01, 1],
+    'Colour of the whole melt',
+    ['hue',         'Hue waves',                           0, 1, 0.01, 0.17],
+    ['hueSpeed',    'Hue wave speed',                      0, 3, 0.01, 0.49],
+    ['hueScale',    'Hue waves across screen',             0.2, 8, 0.1, 0.5],
+    ['blow',        'Highlight blow-out',                  0, 2, 0.01, 0],
+    ['chroma',      'Colour fringe (px)',                  0, 8, 0.1, 5],
+  ],
+};
+const isParam = p => Array.isArray(p);
+const DEFAULTS = Object.fromEntries(Object.entries(PARAMS).map(([m, list]) =>
+  [m, Object.fromEntries(list.filter(isParam).map(p => [p[0], p[5]]))]));
+const STORE = 'melt-screensaver-tuning-v1';
+let S;
+try { S = JSON.parse(localStorage.getItem(STORE)); } catch (e) { S = null; }
+S = { melt: { ...DEFAULTS.melt, ...(S && S.melt) } };
+const save = () => { try { localStorage.setItem(STORE, JSON.stringify(S)); } catch (e) {} showJSON(); };
+const showJSON = () => { $('#out').value = JSON.stringify(S, null, 1); };
+
+// ---------- GL helpers ----------
+const VS = `#version 300 es
+in vec2 a; void main() { gl_Position = vec4(a, 0.0, 1.0); }`;
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS))
+    throw new Error(gl.getShaderInfoLog(s) + '\n' + src.split('\n').map((l, i) => (i + 1) + ': ' + l).join('\n'));
+  return s;
+}
+function program(fs) {
+  const p = gl.createProgram();
+  gl.attachShader(p, compile(gl.VERTEX_SHADER, VS));
+  gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+  gl.bindAttribLocation(p, 0, 'a');
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const u = {};
+  const n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS);
+  for (let i = 0; i < n; i++) {
+    const info = gl.getActiveUniform(p, i);
+    u[info.name.replace(/\[0\]$/, '')] = gl.getUniformLocation(p, info.name);
+  }
+  return { p, u };
+}
+function makeTex(w, h) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+function makeFbo(...texs) {
+  const f = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, f);
+  texs.forEach((t, i) => gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t, 0));
+  gl.drawBuffers(texs.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+  return f;
+}
+function run(prog, target, w, h, uniforms, textures) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+  gl.viewport(0, 0, w, h);
+  gl.useProgram(prog.p);
+  textures.forEach(([name, t], i) => {
+    gl.activeTexture(gl.TEXTURE0 + i);
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    if (prog.u[name]) gl.uniform1i(prog.u[name], i);
+  });
+  for (const [k, v] of Object.entries(uniforms)) {
+    const loc = prog.u[k];
+    if (!loc) continue;
+    if (typeof v === 'number') gl.uniform1f(loc, v);
+    else if (v.length === 2) gl.uniform2fv(loc, v);
+    else gl.uniform4fv(loc, v);
+  }
+  gl.drawArrays(gl.TRIANGLES, 0, 3);
+}
+
+// ---------- shaders ----------
+const COMMON = `#version 300 es
+precision highp float; precision highp int;
+uint pcg(uint v) { uint s = v * 747796405u + 2891336453u; uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; return (w >> 22u) ^ w; }
+float rnd(uint a, uint b) { return float(pcg(a ^ pcg(b))) * (1.0 / 4294967296.0); }
+float luma(vec3 c) { return clamp(dot(c, vec3(0.299, 0.587, 0.114)), 0.0, 1.0); }
+// smooth 1-D value noise
+float vnoise(float x, uint seed) {
+  float i = floor(x), f = x - i, s = f * f * (3.0 - 2.0 * f);
+  return mix(rnd(uint(int(i)), seed), rnd(uint(int(i) + 1), seed), s);
+}
+`;
+
+// One melt step.
+//   State A: rgb = paint colour, alpha = 1 - speed (so an opaque screenshot starts still).
+//   State B: r = 1 where the paint came from the colour screen behind (it always flows).
+// Behind the screenshot is a rainbow screen whose hues shift smoothly. Where moving paint tears
+// away from slower paint above it (or from the top edge), the colour behind shows through and is
+// picked up and pulled down with the flow, so each stream carries the history of the hue at the
+// spot where it tore open. Row 0 is the bottom.
+const MELT_STEP = COMMON + `
+uniform sampler2D uState, uExtra;
+uniform vec2 uRes;
+uniform float uFrame, uDt, uTime, uDelay, uBuildUp, uSeed;
+uniform float uWfSpacing, uWfCover, uWfEdge, uWfStagger, uBrightPow, uDripVar;
+uniform float uGravity, uMaxSpeed, uDrag, uWobble, uSmooth;
+uniform float uBhSpeed, uBhSpread, uBhSat, uBhBright;
+layout(location = 0) out vec4 oState;
+layout(location = 1) out vec4 oExtra;
+
+float speedAt(ivec2 q, ivec2 R) { return 1.0 - texelFetch(uState, clamp(q, ivec2(0), R - 1), 0).a; }
+
+// The colour screen behind: a smooth, fully saturated rainbow drifting across the screen and in time
+vec3 behind(vec2 uv, float t) {
+  float h = t * uBhSpeed + (uv.x * 0.6 + (1.0 - uv.y) * 0.4) * uBhSpread
+          + 0.06 * sin(6.2831853 * (uv.y * 1.3 - uv.x * 0.7) + t * 0.3);
+  vec3 c = clamp(abs(fract(h + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
+  c = c * c * (3.0 - 2.0 * c);              // round off the corners so the hues blend smoothly
+  return mix(vec3(luma(c)), c, uBhSat) * uBhBright;
+}
+
+void main() {
+  ivec2 R = ivec2(uRes);
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  uint frame = uint(uFrame), sd = uint(uSeed);
+  float x = float(p.x) + 0.5;
+
+  // Waterfalls: bands of neighbouring columns; placement changes with the seed
+  float n = 0.7 * vnoise(x / uWfSpacing, 51u + sd) + 0.3 * vnoise(x / (uWfSpacing * 0.37), 52u + sd);
+  float th = mix(0.85, 0.15, uWfCover);
+  float wf = smoothstep(th - uWfEdge, th + uWfEdge, n);
+  float start = uDelay + vnoise(x / uWfSpacing, 53u + sd) * uWfStagger;
+  float lr = clamp((uTime - start) / uBuildUp, 0.0, 1.0);
+  lr = lr * lr * (3.0 - 2.0 * lr);
+
+  // Speed of the paint arriving here: the fastest of this pixel and the ones just above
+  float s = speedAt(p, R);
+  for (int k = 1; k <= 8; k++) {
+    if (float(k) > uMaxSpeed * uDt + 1.0) break;
+    s = max(s, speedAt(p + ivec2(0, k), R));
+  }
+  float vy = s * uMaxSpeed;
+  float vx = uWobble * vy * 2.0 * (vnoise((float(p.y) + x * 0.37) / 60.0 + uTime * 0.4, 61u + sd) - 0.5);
+
+  // Fetch from upstream: smooth (blended) or crisp (whole-pixel jumps)
+  vec2 src = gl_FragCoord.xy + vec2(-vx, vy) * uDt;
+  vec4 smoothC = texture(uState, src / uRes);
+  vec2 jitter = vec2(rnd(uint(p.y) + 977u, frame * 2u + 1u), rnd(uint(p.x), frame * 2u + sd));
+  vec4 crisp = texelFetch(uState, clamp(ivec2(floor(src - 0.5 + jitter)), ivec2(0), R - 1), 0);
+  vec3 c = mix(crisp.rgb, smoothC.rgb, uSmooth);
+  float sp = 1.0 - smoothC.a;
+  float hole = texture(uExtra, src / uRes).r;
+
+  // Tearing: this spot's paint is moving, but the paint it would pull down is much slower (or
+  // past the top edge). Instead of stretching the slow paint, a gap opens: the colour screen
+  // behind shows through here and the flow picks it up.
+  float own = speedAt(p, R);
+  if (own > 0.05) {
+    ivec2 sq = clamp(ivec2(floor(src)), ivec2(0), R - 1);
+    bool gap = src.y >= uRes.y || p.y >= R.y - 1
+            || speedAt(sq, R) < 0.3 * own || speedAt(p + ivec2(0, 1), R) < 0.3 * own;
+    if (gap) {
+      c = behind(gl_FragCoord.xy / uRes, uTime);
+      hole = 1.0;
+      sp = max(sp, own);
+    } else if (sq.y >= R.y - 1 || speedAt(sq + ivec2(0, 1), R) < 0.3 * own) {
+      // just below a gap: take the source pixel whole, so no slow paint blends in
+      c = texelFetch(uState, sq, 0).rgb;
+      hole = texelFetch(uExtra, sq, 0).r;
+      sp = speedAt(sq, R);
+    }
+  }
+
+  // Gravity pulls bright paint, and everything pulled from behind, inside waterfalls;
+  // dim paint thickens and stops.
+  float colVar = mix(1.0, rnd(uint(p.x), 37u + sd), uDripVar);
+  float gate = wf * colVar * max(pow(luma(c), uBrightPow), hole) * lr;
+  sp += uGravity / uMaxSpeed * gate * uDt;
+  sp -= uDrag * uDt * sp * (1.0 - gate);
+  sp = clamp(sp, 0.0, 1.0);
+
+  // Store the speed (dithered, so slow accelerations still add up in 8 bits)
+  uint id = uint(p.x) + uint(p.y) * 65521u;
+  float q = floor(sp * 255.0 + rnd(id, frame * 5u + 3u)) / 255.0;
+  oState = vec4(c, 1.0 - clamp(q, 0.0, 1.0));
+  oExtra = vec4(hole, 0.0, 0.0, 1.0);
+}`;
+
+// Shows the melt: wet shine and refraction on moving paint, colour fringe, hue waves, blow-out.
+const MELT_SHOW = COMMON + `
+uniform sampler2D uState;
+uniform vec2 uCanvas, uImg;
+uniform float uT, uRamp, uHue, uHueSpeed, uHueScale, uBlow, uChroma, uGloss, uBump, uRefract;
+out vec4 o;
+vec3 hueRotate(vec3 c, float a) {
+  const mat3 toYIQ = mat3(0.299, 0.596, 0.211, 0.587, -0.274, -0.523, 0.114, -0.322, 0.312);
+  const mat3 toRGB = mat3(1.0, 1.0, 1.0, 0.956, -0.272, -1.106, 0.621, -0.647, 1.703);
+  vec3 y = toYIQ * c;
+  float cs = cos(a), sn = sin(a);
+  y.yz = mat2(cs, sn, -sn, cs) * y.yz;
+  return toRGB * y;
+}
+vec3 px(vec2 ip) { return texelFetch(uState, clamp(ivec2(ip), ivec2(0), ivec2(uImg) - 1), 0).rgb; }
+void main() {
+  float s = min(uCanvas.x / uImg.x, uCanvas.y / uImg.y);
+  vec2 size = uImg * s, off = (uCanvas - size) * 0.5;
+  vec2 uv = (gl_FragCoord.xy - off) / size;
+  if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0)))) { o = vec4(0.0, 0.0, 0.0, 1.0); return; }
+
+  // Moving paint is wet: bumpy surface from brightness edges, with shine and refraction
+  vec2 t = 1.0 / uImg;
+  float wet = smoothstep(0.0, 0.1, 1.0 - texture(uState, uv).a);
+  float lx = luma(texture(uState, uv + vec2(t.x, 0.0)).rgb) - luma(texture(uState, uv - vec2(t.x, 0.0)).rgb);
+  float ly = luma(texture(uState, uv + vec2(0.0, t.y)).rgb) - luma(texture(uState, uv - vec2(0.0, t.y)).rgb);
+  vec3 nrm = normalize(vec3(-lx * uBump, -ly * uBump, 1.0));
+  vec2 ip = uv * uImg + nrm.xy * uRefract * wet * 4.0;
+
+  float dx = uChroma * uRamp;
+  vec3 c = vec3(px(ip + vec2(dx, 0.0)).r, px(ip).g, px(ip - vec2(dx, 0.0)).b);
+  float w = 0.5 + 0.5 * sin((uv.y + uv.x * 0.4) * uHueScale * 6.2831853 + uT * uHueSpeed);
+  c = hueRotate(c, uHue * uRamp * w * w * 3.14159);
+  c *= 1.0 + uBlow * uRamp * 0.6;
+  float peak = max(c.r, max(c.g, c.b));
+  c = mix(c, vec3(1.0, 0.95, 0.88), smoothstep(0.8, 1.3, peak) * min(1.0, uBlow * uRamp));
+
+  vec3 L = normalize(vec3(-0.4, 0.7, 0.9));
+  float spec = pow(max(dot(reflect(-L, nrm), vec3(0.0, 0.0, 1.0)), 0.0), 24.0);
+  c *= 1.0 + (dot(nrm, L) - L.z) * 0.6 * wet * uGloss;
+  c += spec * uGloss * wet;
+  o = vec4(clamp(c, 0.0, 1.0), 1.0);
+}`;
+
+let P;
+try {
+  P = { meltStep: program(MELT_STEP), meltShow: program(MELT_SHOW) };
+} catch (e) { fail(e.message); }
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+// ---------- canvas size ----------
+const dpr = () => window.devicePixelRatio || 1;
+function resize() {
+  const w = Math.round(innerWidth * dpr()), h = Math.round(innerHeight * dpr());
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+}
+
+// ---------- melt ----------
+const melt = { w: 0, h: 0, tex: [], ext: [], fb: [], cur: 0, t: 0, frame: 0, source: null, seed: 0 };
+function fakeDesktop() {
+  const W = 3584, H = 2240, c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const x = c.getContext('2d');
+  const g = x.createLinearGradient(0, 0, W, H);
+  g.addColorStop(0, '#1b4fc4'); g.addColorStop(0.55, '#5aa9f5'); g.addColorStop(1, '#f4b37c');
+  x.fillStyle = g; x.fillRect(0, 0, W, H);
+  x.fillStyle = 'rgba(245,245,250,.82)'; x.fillRect(0, 0, W, 48);
+  x.fillStyle = '#111'; x.font = '600 26px -apple-system, Helvetica, sans-serif';
+  x.fillText('Finder     File     Edit     View     Go     Window     Help', 40, 33);
+  const words = 'the melt starts from a still of the screen and slowly drips colour static waves light'.split(' ');
+  let seed = 7; const r = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  const win = (X, Y, w, h, bg, ink, title) => {
+    x.save(); x.shadowColor = 'rgba(0,0,0,.45)'; x.shadowBlur = 60; x.shadowOffsetY = 20;
+    x.fillStyle = bg; x.beginPath(); x.roundRect(X, Y, w, h, 24); x.fill(); x.restore();
+    x.fillStyle = 'rgba(127,127,127,.18)'; x.fillRect(X, Y + 70, w, 2);
+    ['#ff5f57', '#febc2e', '#28c840'].forEach((col, i) => { x.fillStyle = col; x.beginPath(); x.arc(X + 40 + i * 40, Y + 36, 13, 0, 7); x.fill(); });
+    x.fillStyle = ink; x.font = '600 28px -apple-system, Helvetica, sans-serif'; x.fillText(title, X + 180, Y + 46);
+    x.font = '26px ui-monospace, Menlo, monospace';
+    for (let ly = Y + 130; ly < Y + h - 40; ly += 44) {
+      let line = ''; while (line.length < (w - 120) / 17) line += words[Math.floor(r() * words.length)] + ' ';
+      x.fillStyle = ink; x.globalAlpha = 0.55 + r() * 0.45; x.fillText(line.slice(0, Math.floor((w - 120) / 16)), X + 50, ly); x.globalAlpha = 1;
+    }
+  };
+  win(180, 160, 1650, 1250, '#fbfbfd', '#222', 'Notes');
+  win(1520, 460, 1820, 1350, '#1d1f24', '#d7f7c2', 'Terminal — overnight run');
+  x.fillStyle = '#ff7a2f'; x.beginPath(); x.arc(760, 1720, 300, 0, 7); x.fill();
+  x.fillStyle = '#ffe14d'; x.fillRect(260, 1600, 360, 360);
+  return c;
+}
+function upload(tex, img) {
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, img);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+}
+function meltLoad(source, seed) {
+  if (source) melt.source = source;
+  const src = melt.source;
+  const px = S.melt.pixel;
+  let w = Math.max(16, Math.round(src.width / px)), h = Math.max(16, Math.round(src.height / px));
+  if (w > 4096) { h = Math.round(h * 4096 / w); w = 4096; }
+  const c2 = document.createElement('canvas');
+  c2.width = w; c2.height = h;
+  const x = c2.getContext('2d');
+  x.fillStyle = '#000';
+  x.fillRect(0, 0, w, h);                 // fully opaque, so every pixel starts still
+  x.imageSmoothingQuality = 'high';
+  x.drawImage(src, 0, 0, w, h);
+  [...melt.tex, ...melt.ext].forEach(t => gl.deleteTexture(t));
+  melt.fb.forEach(f => gl.deleteFramebuffer(f));
+  melt.tex = [makeTex(w, h), makeTex(w, h)];
+  melt.ext = [makeTex(w, h), makeTex(w, h)];   // starts all zero: no holes yet
+  upload(melt.tex[0], c2);
+  melt.fb = [makeFbo(melt.tex[0], melt.ext[0]), makeFbo(melt.tex[1], melt.ext[1])];
+  melt.seed = seed ?? Math.floor(Math.random() * 100000);
+  $('#seed').textContent = melt.seed;
+  Object.assign(melt, { w, h, cur: 0, t: 0, frame: 0 });
+}
+function meltRamp() {
+  const x = (melt.t - S.melt.delay) / S.melt.buildUp;
+  return x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x);
+}
+function meltStep(dt) {
+  melt.t += dt; melt.frame++;
+  const s = S.melt, dst = 1 - melt.cur;
+  run(P.meltStep, melt.fb[dst], melt.w, melt.h, {
+    uRes: [melt.w, melt.h], uFrame: melt.frame, uDt: dt, uTime: melt.t, uDelay: s.delay, uBuildUp: s.buildUp,
+    uSeed: melt.seed, uWfSpacing: s.wfSpacing, uWfCover: s.wfCover, uWfEdge: s.wfEdge, uWfStagger: s.wfStagger,
+    uBrightPow: s.brightPow, uDripVar: s.dripVar, uGravity: s.gravity, uMaxSpeed: s.maxSpeed, uDrag: s.drag,
+    uWobble: s.wobble, uSmooth: s.smooth,
+    uBhSpeed: s.bhSpeed, uBhSpread: s.bhSpread, uBhSat: s.bhSat, uBhBright: s.bhBright,
+  }, [['uState', melt.tex[melt.cur]], ['uExtra', melt.ext[melt.cur]]]);
+  melt.cur = dst;
+}
+function meltShow() {
+  const s = S.melt;
+  run(P.meltShow, null, canvas.width, canvas.height, {
+    uCanvas: [canvas.width, canvas.height], uImg: [melt.w, melt.h], uT: melt.t, uRamp: meltRamp(),
+    uHue: s.hue, uHueSpeed: s.hueSpeed, uHueScale: s.hueScale, uBlow: s.blow, uChroma: s.chroma,
+    uGloss: s.gloss, uBump: s.bump, uRefract: s.refract,
+  }, [['uState', melt.tex[melt.cur]]]);
+}
+
+// ---------- UI ----------
+const tab = 'melt';
+function buildSliders() {
+  const box = $('#sliders');
+  box.innerHTML = '';
+  for (const p of PARAMS[tab]) {
+    if (!isParam(p)) {
+      const g = document.createElement('div');
+      g.className = 'group'; g.textContent = p;
+      box.appendChild(g);
+      continue;
+    }
+    const [key, label, min, max, step] = p;
+    const d = document.createElement('div');
+    d.className = 's';
+    d.innerHTML = `<label><span>${label}</span><span></span></label><input type="range" min="${min}" max="${max}" step="${step}">`;
+    const input = d.querySelector('input'), val = d.querySelector('label span:last-child');
+    input.value = S[tab][key];
+    val.textContent = S[tab][key];
+    input.addEventListener('input', () => {
+      S[tab][key] = +input.value;
+      val.textContent = input.value;
+      save();
+      if (key === 'pixel') meltLoad(null, melt.seed);
+    });
+    box.appendChild(d);
+  }
+}
+function setTab() {
+  buildSliders();
+  meltLoad();
+}
+$('#restart').onclick = () => meltLoad();
+$('#defaults').onclick = () => {
+  S[tab] = { ...DEFAULTS[tab] };
+  save(); buildSliders();
+  meltLoad();
+};
+$('#copy').onclick = async () => {
+  showJSON();
+  try { await navigator.clipboard.writeText($('#out').value); }
+  catch (e) { $('#out').select(); document.execCommand('copy'); }
+  $('#copy').textContent = 'Copied ✓';
+  setTimeout(() => { $('#copy').textContent = 'Copy settings'; }, 1500);
+};
+$('#load').onclick = () => $('#file').click();
+async function loadFile(file) {
+  if (!file || !file.type.startsWith('image/')) return;
+  const img = new Image();
+  img.src = URL.createObjectURL(file);
+  await img.decode();
+  meltLoad(img);
+}
+$('#file').addEventListener('change', e => loadFile(e.target.files[0]));
+addEventListener('dragover', e => e.preventDefault());
+addEventListener('drop', e => { e.preventDefault(); loadFile(e.dataTransfer.files[0]); });
+addEventListener('keydown', e => {
+  if (e.key === 'h' || e.key === 'H') $('#panel').classList.toggle('hidden');
+  if (e.key === 'r' || e.key === 'R') meltLoad();
+});
+
+// ---------- main loop ----------
+let last = performance.now(), paused = false, frames = 0, fpsT = last;
+function tick(now) {
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  if (!paused && P) {
+    resize();
+    meltStep(dt); meltShow();
+    frames++;
+    if (now - fpsT > 1000) { $('#fps').textContent = frames + ' fps'; frames = 0; fpsT = now; }
+  }
+  requestAnimationFrame(tick);
+}
+
+// Hooks for automated checks: pg.pause(true); pg.melt(seconds); pg.loadURL(url)
+window.pg = {
+  S, setTab, pause(b) { paused = b; last = performance.now(); },
+  melt(sec, dt = 1 / 30) { resize(); for (let i = 0, n = Math.round(sec / dt); i < n; i++) meltStep(dt); meltShow(); },
+  loadURL: async url => { const img = new Image(); img.src = url; await img.decode(); meltLoad(img); },
+};
+
+melt.source = fakeDesktop();
+resize();
+showJSON();
+setTab();
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

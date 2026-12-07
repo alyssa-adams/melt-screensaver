@@ -2,6 +2,11 @@
 
 A macOS screensaver that melts your screen.
 
+![Melt on a made-up desktop: waterfalls of paint pour down over the windows, with a rainbow showing through the tears](docs/melt.gif)
+
+*30 seconds of melt at 3× speed, rendered by Melt's own code. The desktop is a made-up picture,
+not a real screen.*
+
 When it starts, Melt takes a still of each display and slowly melts it. Bright parts drip
 down in waterfalls, and where the paint tears open, a slowly shifting rainbow "behind the
 screen" shows through and gets pulled down with the flow. Each frame builds on the last, and
